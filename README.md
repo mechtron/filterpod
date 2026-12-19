@@ -61,17 +61,32 @@ The first run will open a browser for Spotify login/consent and cache a token in
 
 ---
 
-## AWS Lambda deployment
+## AWS Lambda deployment (free-tier friendly)
 
 The code is Lambda-ready (`lambda_function.handler`). The main challenge with Spotify on Lambda is **auth**: Spotify OAuth requires an initial interactive login to get a refresh token. Lambda should then run non-interactively using that cached token.
+
+### Free-tier settings (recommended)
+
+To stay comfortably within AWS Lambda's free tier, use a small/occasional setup:
+
+- **Memory:** `128 MB` (set in `template.yaml`)
+- **Timeout:** `60 seconds` (usually plenty; Spotify API calls are small)
+- **Schedule:** `rate(12 hours)` or `rate(1 day)` (default in template is 12 hours)
+- **Architecture:** `arm64` (good performance/cost profile)
+- **Secret storage:** prefer **SSM Parameter Store** parameter for the token cache JSON to avoid Secrets Manager charges outside trial
+- **No VPC:** do **not** attach the function to a VPC (avoids NAT Gateway costs and keeps Spotify API access simple)
+- **No extra services:** only Lambda + EventBridge schedule + logs/SSM parameter are needed
+- **Scope the work:** set `SHOWS` to only the podcasts you care about (fewer API calls, faster runs)
+
+With a daily or twice-daily schedule, usage is tiny compared to the monthly Lambda free tier (requests + compute). CloudWatch Logs will store a small amount of logs; set a short log retention period (e.g. 7-14 days) if you want to minimize log storage cost.
 
 ### How auth works on Lambda
 
 - Locally, run once to generate `.cache-spotify-token` (Spotipy cache file).
 - Provide that token cache JSON to Lambda via one of:
+  - `SPOTIFY_TOKEN_SSM_PARAM` (recommended for free tier: SSM Parameter Store parameter containing the JSON), or
   - `SPOTIFY_TOKEN_CACHE_JSON` (env var / secret-injected env var), or
-  - `SPOTIFY_TOKEN_SECRET_ID` (AWS Secrets Manager secret containing the JSON), or
-  - `SPOTIFY_TOKEN_SSM_PARAM` (SSM Parameter Store parameter containing the JSON)
+  - `SPOTIFY_TOKEN_SECRET_ID` (Secrets Manager secret containing the JSON; may cost outside trial)
 - In Lambda, `filterpod.py` seeds the token cache into `/tmp` and Spotipy refreshes the access token automatically.
 
 **Important:** the cached token JSON must include a `refresh_token`.
@@ -118,7 +133,7 @@ The handler returns:
 
 ### Option A: Deploy with AWS SAM (recommended)
 
-This repo includes `template.yaml` for a scheduled Lambda.
+This repo includes `template.yaml` for a scheduled Lambda (defaults tuned for free-tier usage).
 
 Prereqs:
 - AWS SAM CLI installed
@@ -134,10 +149,15 @@ sam deploy --guided
 
 During guided deploy, provide:
 - Spotify client ID/secret
-- `SPOTIFY_TOKEN_CACHE_JSON` (paste the JSON from `.cache-spotify-token`)
-- schedule (default is every 6 hours)
+- Token source (recommended): `SPOTIFY_TOKEN_SSM_PARAM` (SSM parameter name holding the `.cache-spotify-token` JSON)
+  - or `SPOTIFY_TOKEN_CACHE_JSON` directly
+- schedule (default is every 12 hours)
 
 The template creates an EventBridge schedule that invokes the function automatically.
+
+#### Free-tier tip: store token in SSM Parameter Store
+
+Create a SecureString parameter with the contents of `.cache-spotify-token` (JSON) and pass its name as `SPOTIFY_TOKEN_SSM_PARAM` (for example `/filterpod/spotify_token_cache`). This avoids Secrets Manager charges outside trial.
 
 If you use `SPOTIFY_TOKEN_SECRET_ID` / `SPOTIFY_TOKEN_SSM_PARAM`, make sure the Lambda role has permission to read that secret/parameter (the SAM template includes basic policies when those params are set).
 

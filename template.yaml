@@ -1,12 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: filterpod - scheduled Lambda to refresh a filtered Spotify podcast playlist
+Description: filterpod - scheduled Lambda to refresh a filtered Spotify podcast playlist (free-tier friendly)
 
 Globals:
   Function:
     Runtime: python3.12
-    Timeout: 180
-    MemorySize: 256
+    Timeout: 60
+    MemorySize: 128
     Architectures:
       - arm64
 
@@ -23,15 +23,15 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    Description: "JSON contents of a local Spotipy .cache-spotify-token file (must include refresh_token). Leave empty if using SpotifyTokenSecretId/SpotifyTokenSsmParam."
-  SpotifyTokenSecretId:
-    Type: String
-    Default: ""
-    Description: "Optional: Secrets Manager secret name/ARN containing the token cache JSON."
+    Description: "JSON contents of local .cache-spotify-token (must include refresh_token). Leave empty if using SpotifyTokenSsmParam/SpotifyTokenSecretId."
   SpotifyTokenSsmParam:
     Type: String
     Default: ""
-    Description: "Optional: SSM Parameter Store parameter name containing the token cache JSON."
+    Description: "Recommended (free tier): SSM Parameter Store parameter name containing the token cache JSON (e.g. /filterpod/spotify_token_cache)."
+  SpotifyTokenSecretId:
+    Type: String
+    Default: ""
+    Description: "Optional: Secrets Manager secret name/ARN containing token cache JSON. Note: Secrets Manager may incur cost outside free trial."
   PlaylistName:
     Type: String
     Default: Podcast Queue
@@ -41,8 +41,8 @@ Parameters:
     Description: Optional comma-separated show URLs/IDs. Empty = all saved shows in your library.
   ScheduleExpression:
     Type: String
-    Default: rate(6 hours)
-    Description: EventBridge schedule expression (e.g. rate(6 hours) or cron(0 14 * * ? *))
+    Default: rate(12 hours)
+    Description: EventBridge schedule expression. Free-tier friendly default is every 12 hours.
 
 Conditions:
   HasTokenSecret: !Not [!Equals [!Ref SpotifyTokenSecretId, ""]]
@@ -65,7 +65,7 @@ Resources:
           SPOTIFY_TOKEN_SSM_PARAM: !Ref SpotifyTokenSsmParam
           PLAYLIST_NAME: !Ref PlaylistName
           SHOWS: !Ref Shows
-          # Optional tuning (uncomment or set in console)
+          # Optional tuning
           # MIN_REMAINING_MINUTES: "3"
           # MAX_EPISODES_PER_SHOW: "5"
           # MAX_PLAYLIST_EPISODES: "100"
@@ -98,4 +98,8 @@ Resources:
 
 Outputs:
   FilterpodFunctionName:
+    Description: Lambda function name
     Value: !Ref FilterpodFunction
+  FilterpodFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt FilterpodFunction.Arn
