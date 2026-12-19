@@ -1,0 +1,10 @@
+.env
+.env.local
+.cache
+.cache-*
+__pycache__/
+*.pyc
+.venv/
+venv/
+config.json
+.DS_Store
