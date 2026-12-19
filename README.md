@@ -2,7 +2,7 @@
 
 A small Python app/script that builds a Spotify playlist of podcast episodes you actually want to listen to.
 
-It connects to the Spotify Web API and creates/updates a playlist (default: **"Podcast Queue"**) with filtered episodes, sorted newest-first.
+It connects to the Spotify Web API and creates/updates a playlist (default: **"Podcast Queue"**) with filtered episodes, sorted newest-first (with optional favorite shows prioritized at the top).
 
 ## What it filters out
 
@@ -101,9 +101,11 @@ With a daily or twice-daily schedule, usage is tiny compared to the monthly Lamb
 Optional:
 
 - `SHOWS` (comma-separated show URLs/IDs; empty = all saved shows in your library)
+- `FAVORITE_SHOWS` (comma-separated show URLs/IDs to prioritize at the top; order matters)
 - `PLAYLIST_NAME` (default `Podcast Queue`)
 - `PLAYLIST_DESCRIPTION`
-- `MIN_REMAINING_MINUTES` (default `3`)
+- `PLAYLIST_ID` (use an existing playlist instead of creating/finding by name)
+- `MIN_REMAINING_MINUTES` (default `10`)
 - `MAX_EPISODES_PER_SHOW` (default `5`)
 - `MAX_PLAYLIST_EPISODES` (default `100`)
 - `RERUN_KEYWORDS` (comma-separated)
@@ -188,7 +190,9 @@ You can also package as a Lambda container image (useful for dependency consiste
 ## Configuration (CLI and Lambda)
 
 - `SHOWS` – comma-separated show URLs/URIs/IDs. If empty, uses **all shows in your Spotify library**.
-- `MIN_REMAINING_MINUTES` – skip in-progress episodes with less than this much time left (default: `3`)
+- `FAVORITE_SHOWS` – comma-separated show URLs/URIs/IDs to prioritize at the top of the playlist (order matters)
+- `PLAYLIST_ID` – optional existing playlist ID to update (skips create/find-by-name)
+- `MIN_REMAINING_MINUTES` – skip in-progress episodes with less than this much time left (default: `10`)
 - `MAX_EPISODES_PER_SHOW` – max episodes to pull per show (default: `5`)
 - `MAX_PLAYLIST_EPISODES` – max total episodes in the playlist (default: `100`)
 - `RERUN_KEYWORDS` – comma-separated keywords used to detect reruns/replays
@@ -201,6 +205,12 @@ python filterpod.py --min-remaining-minutes 5
 
 # Only pull top 2 per show, 30 total
 python filterpod.py --max-per-show 2 --max-total 30
+
+# Prioritize favorite podcasts at the top
+python filterpod.py --favorite-shows "https://open.spotify.com/show/AAA,https://open.spotify.com/show/BBB"
+
+# Update a specific existing playlist
+python filterpod.py --playlist-id YOUR_PLAYLIST_ID
 
 # Preview decisions
 python filterpod.py --dry-run --verbose

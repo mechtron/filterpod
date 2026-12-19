@@ -108,6 +108,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-per-show", type=int, default=None, help="Override MAX_EPISODES_PER_SHOW")
     p.add_argument("--max-total", type=int, default=None, help="Override MAX_PLAYLIST_EPISODES")
     p.add_argument("--min-remaining-minutes", type=float, default=None, help="Override MIN_REMAINING_MINUTES")
+    p.add_argument("--favorite-shows", default=None, help="Comma-separated show URLs/IDs to prioritize at the top")
     p.add_argument("--include-played", action="store_true", help="Include fully played episodes (default: exclude)")
     p.add_argument("--public", action="store_true", help="Make the playlist public (default: private)")
     p.add_argument("--verbose", action="store_true", help="Print filter decisions")
@@ -511,7 +512,7 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     playlist_description = str(cfg.get("playlist_description") or os.getenv("PLAYLIST_DESCRIPTION", "Auto-curated podcast episodes (filtered)"))
     playlist_id_cfg = str(cfg.get("playlist_id") or os.getenv("PLAYLIST_ID", "")).strip()
 
-    min_remaining = float(cfg.get("min_remaining_minutes") if cfg.get("min_remaining_minutes") is not None else os.getenv("MIN_REMAINING_MINUTES", "3"))
+    min_remaining = float(cfg.get("min_remaining_minutes") if cfg.get("min_remaining_minutes") is not None else os.getenv("MIN_REMAINING_MINUTES", "10"))
     max_per_show = int(cfg.get("max_per_show") if cfg.get("max_per_show") is not None else os.getenv("MAX_EPISODES_PER_SHOW", "5"))
     max_total = int(cfg.get("max_total") if cfg.get("max_total") is not None else os.getenv("MAX_PLAYLIST_EPISODES", "100"))
     dry_run = _coerce_bool(cfg.get("dry_run"), _env_bool("DRY_RUN", False))
@@ -519,7 +520,7 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     public = _coerce_bool(cfg.get("public"), _env_bool("PUBLIC_PLAYLIST", False))
     verbose = _coerce_bool(cfg.get("verbose"), _env_bool("VERBOSE", False))
 
-    # Shows/rerun keywords can be list or CSV string
+    # Shows/rerun keywords/favorites can be list or CSV string
     shows_cfg = cfg.get("shows")
     if isinstance(shows_cfg, list):
         configured_shows = [extract_show_id(str(s)) for s in shows_cfg if str(s).strip()]
@@ -527,6 +528,14 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         configured_shows = [extract_show_id(s) for s in shows_cfg.split(",") if s.strip()]
     else:
         configured_shows = [extract_show_id(s) for s in getenv_list("SHOWS")]
+
+    fav_cfg = cfg.get("favorite_shows")
+    if isinstance(fav_cfg, list):
+        favorite_show_ids = [extract_show_id(str(s)) for s in fav_cfg if str(s).strip()]
+    elif isinstance(fav_cfg, str):
+        favorite_show_ids = [extract_show_id(s) for s in fav_cfg.split(",") if s.strip()]
+    else:
+        favorite_show_ids = [extract_show_id(s) for s in getenv_list("FAVORITE_SHOWS")]
 
     rk_cfg = cfg.get("rerun_keywords")
     if isinstance(rk_cfg, list):
@@ -597,9 +606,20 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             if count_for_show >= max_per_show:
                 break
 
-    # Global sort: newest first across all shows
-    selected.sort(key=lambda e: (e.release_date or dt.date.min, e.show_name.lower(), e.name.lower()), reverse=True)
-    selected = selected[:max_total]
+    # Sort: favorite shows first (in configured order), then newest first within each group.
+    fav_rank = {sid: i for i, sid in enumerate(favorite_show_ids)}
+    fav = [e for e in selected if e.show_id in fav_rank]
+    rest = [e for e in selected if e.show_id not in fav_rank]
+    fav.sort(
+        key=lambda e: (
+            fav_rank.get(e.show_id, 10**9),
+            -((e.release_date or dt.date.min).toordinal()),
+            e.show_name.lower(),
+            e.name.lower(),
+        )
+    )
+    rest.sort(key=lambda e: (e.release_date or dt.date.min, e.show_name.lower(), e.name.lower()), reverse=True)
+    selected = (fav + rest)[:max_total]
     uris = [ep.uri for ep in selected if ep.uri]
 
     result: dict[str, Any] = {
@@ -609,6 +629,8 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         "shows_count": len(shows),
         "fetched_count": fetched_count,
         "selected_count": len(selected),
+        "favorite_show_ids": favorite_show_ids,
+        "favorite_selected_count": sum(1 for ep in selected if ep.show_id in fav_rank),
         "selected": [ep.to_dict() for ep in selected],
         "show_errors": show_errors,
     }
@@ -653,6 +675,8 @@ def main() -> int:
         cfg["playlist_name"] = args.playlist_name
     if args.playlist_id is not None:
         cfg["playlist_id"] = args.playlist_id
+    if args.favorite_shows is not None:
+        cfg["favorite_shows"] = args.favorite_shows
     if args.max_per_show is not None:
         cfg["max_per_show"] = args.max_per_show
     if args.max_total is not None:
