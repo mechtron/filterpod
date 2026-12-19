@@ -221,6 +221,7 @@ python filterpod.py --dry-run --verbose
 - The script replaces the playlist contents each run (so it stays fresh).
 - For Lambda, keep `SPOTIFY_TOKEN_CACHE_JSON` in a secret store (Secrets Manager / SSM SecureString) rather than plain text when possible.
 - Spotify tokens/refresh behavior can change; if refresh fails, regenerate `.cache-spotify-token` locally and update the secret.
+- If Spotify returns `403 Forbidden` when creating playlists (even with correct scopes), your app may be in Development Mode and the account is not allowed in User Management, or the token belongs to a different app/account. Use `python test-api.py` to diagnose. Workaround: create the playlist manually in Spotify and run with `--playlist-id <id>` (or set `PLAYLIST_ID`).
 
 ## Possible next improvements
 

@@ -104,6 +104,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", default=".env", help="Path to .env config file (default: .env)")
     p.add_argument("--dry-run", action="store_true", help="Show what would be added without modifying playlists")
     p.add_argument("--playlist-name", default=None, help="Override PLAYLIST_NAME")
+    p.add_argument("--playlist-id", default=None, help="Use an existing playlist ID (skips playlist creation; useful if create is forbidden)")
     p.add_argument("--max-per-show", type=int, default=None, help="Override MAX_EPISODES_PER_SHOW")
     p.add_argument("--max-total", type=int, default=None, help="Override MAX_PLAYLIST_EPISODES")
     p.add_argument("--min-remaining-minutes", type=float, default=None, help="Override MIN_REMAINING_MINUTES")
@@ -443,13 +444,30 @@ def get_or_create_playlist(sp: spotipy.Spotify, name: str, description: str, pub
         else:
             break
 
-    created = sp.user_playlist_create(
-        user=user_id,
-        name=name,
-        public=public,
-        description=description[:300],
+    payload = {
+        "name": name,
+        "public": public,
+        "description": description[:300],
+    }
+
+    # Prefer /me/playlists (works for current user); fall back to /users/{id}/playlists.
+    errors = []
+    for endpoint in ("me/playlists", f"users/{user_id}/playlists"):
+        try:
+            created = sp._post(endpoint, payload=payload)
+            if isinstance(created, dict) and created.get("id"):
+                return created["id"]
+            errors.append(f"{endpoint}: unexpected response {created!r}")
+        except Exception as e:
+            errors.append(f"{endpoint}: {e}")
+
+    raise RuntimeError(
+        f"Spotify denied playlist creation for user '{user_id}'. "
+        f"Create a playlist named '{name}' manually in Spotify and rerun (the script will reuse it), "
+        "or fix app access in Spotify Developer Dashboard (if app is in Development Mode, add this account under User Management; "
+        "also ensure you are using the same app's client ID/secret). "
+        f"Attempts: {' | '.join(errors)}"
     )
-    return created["id"]
 
 
 def replace_playlist_items(sp: spotipy.Spotify, playlist_id: str, uris: list[str]) -> None:
@@ -491,6 +509,7 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
 
     playlist_name = str(cfg.get("playlist_name") or os.getenv("PLAYLIST_NAME", "Podcast Queue"))
     playlist_description = str(cfg.get("playlist_description") or os.getenv("PLAYLIST_DESCRIPTION", "Auto-curated podcast episodes (filtered)"))
+    playlist_id_cfg = str(cfg.get("playlist_id") or os.getenv("PLAYLIST_ID", "")).strip()
 
     min_remaining = float(cfg.get("min_remaining_minutes") if cfg.get("min_remaining_minutes") is not None else os.getenv("MIN_REMAINING_MINUTES", "3"))
     max_per_show = int(cfg.get("max_per_show") if cfg.get("max_per_show") is not None else os.getenv("MAX_EPISODES_PER_SHOW", "5"))
@@ -599,9 +618,16 @@ def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     if dry_run or not uris:
         if not uris:
             result["message"] = "No episodes left after filtering."
+        # Still resolve playlist URL if a fixed playlist was configured.
+        if playlist_id_cfg:
+            result["playlist_id"] = playlist_id_cfg
+            result["playlist_url"] = f"https://open.spotify.com/playlist/{playlist_id_cfg}"
         return result
 
-    playlist_id = get_or_create_playlist(sp, playlist_name, playlist_description, public=public)
+    if playlist_id_cfg:
+        playlist_id = playlist_id_cfg
+    else:
+        playlist_id = get_or_create_playlist(sp, playlist_name, playlist_description, public=public)
     replace_playlist_items(sp, playlist_id, uris)
 
     result["playlist_id"] = playlist_id
@@ -625,6 +651,8 @@ def main() -> int:
     }
     if args.playlist_name is not None:
         cfg["playlist_name"] = args.playlist_name
+    if args.playlist_id is not None:
+        cfg["playlist_id"] = args.playlist_id
     if args.max_per_show is not None:
         cfg["max_per_show"] = args.max_per_show
     if args.max_total is not None:
