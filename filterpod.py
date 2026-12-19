@@ -7,25 +7,31 @@ Filters out:
 - episodes you've mostly finished (small remaining time)
 - likely re-runs/replays (keyword heuristics + duplicate-title detection)
 
-Usage:
-  python filterpod.py --dry-run
-  python filterpod.py
-  python filterpod.py --config .env
+Works as:
+- Local CLI: python filterpod.py --dry-run
+- AWS Lambda: lambda_function.handler (see lambda_function.py)
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import re
 import sys
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import spotipy
-from dotenv import load_dotenv
+from spotipy.cache_handler import CacheFileHandler
 from spotipy.oauth2 import SpotifyOAuth
+
+try:
+    from dotenv import load_dotenv
+except Exception:  # optional for Lambda deployments
+    def load_dotenv(*args, **kwargs):
+        return False
 
 
 SCOPES = [
@@ -34,6 +40,11 @@ SCOPES = [
     "playlist-read-private",
     "playlist-modify-private",
     "playlist-modify-public",
+]
+
+DEFAULT_RERUN_KEYWORDS = [
+    "rerun", "re-run", "replay", "encore", "rebroadcast",
+    "classic episode", "from the archive", "best of",
 ]
 
 
@@ -71,6 +82,22 @@ class Episode:
             return 0.0
         return min(max(self.resume_position_ms / self.duration_ms, 0.0), 1.0)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uri": self.uri,
+            "id": self.id,
+            "name": self.name,
+            "show_name": self.show_name,
+            "show_id": self.show_id,
+            "release_date": self.release_date.isoformat() if self.release_date else None,
+            "duration_ms": self.duration_ms,
+            "resume_position_ms": self.resume_position_ms,
+            "fully_played": self.fully_played,
+            "is_playable": self.is_playable,
+            "is_paywalled": self.is_paywalled,
+            "remaining_minutes": round(self.remaining_minutes, 2),
+        }
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Create/update a filtered Spotify podcast playlist.")
@@ -86,11 +113,18 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def getenv_list(name: str) -> list[str]:
+def getenv_list(name: str, default: Optional[list[str]] = None) -> list[str]:
     raw = os.getenv(name, "").strip()
     if not raw:
-        return []
+        return list(default) if default else []
     return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
 def parse_date(value: Optional[str]) -> Optional[dt.date]:
@@ -159,23 +193,103 @@ def extract_show_id(show_ref: str) -> str:
     return s
 
 
-def get_spotify_client() -> spotipy.Spotify:
+def _is_lambda() -> bool:
+    return bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME") or os.getenv("AWS_EXECUTION_ENV"))
+
+
+def _load_token_cache_json() -> str:
+    """
+    Load Spotify token cache JSON for non-interactive auth.
+
+    Supported sources (first match wins):
+    - SPOTIFY_TOKEN_CACHE_JSON env var (raw JSON string)
+    - SPOTIFY_TOKEN_SECRET_ID env var (AWS Secrets Manager secret name/ARN; secret value is the JSON)
+    - SPOTIFY_TOKEN_SSM_PARAM env var (AWS SSM Parameter Store name; parameter value is the JSON)
+    """
+    token_cache_json = os.getenv("SPOTIFY_TOKEN_CACHE_JSON", "").strip()
+    if token_cache_json:
+        return token_cache_json
+
+    secret_id = os.getenv("SPOTIFY_TOKEN_SECRET_ID", "").strip()
+    if secret_id:
+        try:
+            import boto3  # available in AWS Lambda runtime
+        except Exception as e:
+            raise RuntimeError("SPOTIFY_TOKEN_SECRET_ID is set but boto3 is not available") from e
+        client = boto3.client("secretsmanager")
+        resp = client.get_secret_value(SecretId=secret_id)
+        return (resp.get("SecretString") or "").strip()
+
+    ssm_param = os.getenv("SPOTIFY_TOKEN_SSM_PARAM", "").strip()
+    if ssm_param:
+        try:
+            import boto3  # available in AWS Lambda runtime
+        except Exception as e:
+            raise RuntimeError("SPOTIFY_TOKEN_SSM_PARAM is set but boto3 is not available") from e
+        client = boto3.client("ssm")
+        resp = client.get_parameter(Name=ssm_param, WithDecryption=True)
+        return ((resp.get("Parameter") or {}).get("Value") or "").strip()
+
+    return ""
+
+
+def get_spotify_client(*, interactive: Optional[bool] = None) -> spotipy.Spotify:
+    """
+    Create a Spotify client.
+
+    Auth options:
+    - Local interactive (default outside Lambda): browser OAuth, token cached to .cache-spotify-token
+    - Non-interactive/Lambda: provide SPOTIFY_TOKEN_CACHE_JSON (or Secrets Manager/SSM via
+      SPOTIFY_TOKEN_SECRET_ID / SPOTIFY_TOKEN_SSM_PARAM). The value must be the JSON contents of a
+      previously obtained Spotipy token cache (must include refresh_token). The cache is seeded into
+      /tmp so Spotipy can refresh access tokens without a browser.
+    """
     client_id = os.getenv("SPOTIFY_CLIENT_ID")
     client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
     redirect_uri = os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback")
     if not client_id or not client_secret:
-        print("Missing SPOTIFY_CLIENT_ID/SPOTIFY_CLIENT_SECRET. Copy .env.example to .env and fill it in.", file=sys.stderr)
-        sys.exit(2)
+        raise RuntimeError(
+            "Missing SPOTIFY_CLIENT_ID/SPOTIFY_CLIENT_SECRET. "
+            "Set them as environment variables (or in .env for local use)."
+        )
 
-    cache_path = os.path.join(os.getcwd(), ".cache-spotify-token")
+    if interactive is None:
+        interactive = not _is_lambda()
+
+    # Use /tmp in Lambda (writable). Locally use a dotfile in cwd.
+    default_cache_path = "/tmp/.cache-spotify-token" if _is_lambda() else os.path.join(os.getcwd(), ".cache-spotify-token")
+    cache_path = os.getenv("SPOTIFY_CACHE_PATH", default_cache_path)
+    cache_handler = CacheFileHandler(cache_path=cache_path)
+
+    # Seed cache from env/secret store (for Lambda / CI / non-interactive use).
+    token_cache_json = _load_token_cache_json()
+    if token_cache_json:
+        try:
+            token_info = json.loads(token_cache_json)
+            if isinstance(token_info, dict):
+                cache_handler.save_token_to_cache(token_info)
+        except Exception as e:
+            raise RuntimeError(f"Spotify token cache JSON is not valid JSON: {e}") from e
+
     auth = SpotifyOAuth(
         client_id=client_id,
         client_secret=client_secret,
         redirect_uri=redirect_uri,
         scope=" ".join(SCOPES),
-        open_browser=True,
-        cache_path=cache_path,
+        open_browser=bool(interactive),
+        cache_handler=cache_handler,
     )
+
+    # In non-interactive environments, fail early with a clear message if we have no usable token.
+    if not interactive:
+        token = auth.validate_token(cache_handler.get_cached_token())
+        if not token:
+            raise RuntimeError(
+                "No valid Spotify token available for non-interactive/Lambda use. "
+                "Run locally once to authenticate, then set SPOTIFY_TOKEN_CACHE_JSON to the contents "
+                "of the generated .cache-spotify-token file (or store it in a secret and inject as env var)."
+            )
+
     return spotipy.Spotify(auth_manager=auth, requests_timeout=20, retries=3)
 
 
@@ -248,6 +362,7 @@ def filter_episodes(
     include_played: bool,
     rerun_keywords: list[str],
     verbose: bool = False,
+    log: Optional[list[str]] = None,
 ) -> list[Episode]:
     kept: list[Episode] = []
     seen_titles: set[str] = set()
@@ -258,6 +373,12 @@ def filter_episodes(
         key=lambda e: (e.release_date or dt.date.min, e.name),
         reverse=True,
     )
+
+    def _log(msg: str) -> None:
+        if verbose:
+            print(msg)
+        if log is not None:
+            log.append(msg)
 
     for ep in episodes_sorted:
         reasons: list[str] = []
@@ -291,25 +412,17 @@ def filter_episodes(
         if norm:
             if norm in seen_titles:
                 reasons.append("duplicate-title")
-            else:
-                # Only mark as seen if we might keep it; but easier to mark now to
-                # suppress later duplicates regardless. We'll mark after decision.
-                pass
 
         if reasons:
-            if verbose:
-                print(f"SKIP  [{ep.show_name}] {ep.name}  ({'; '.join(reasons)})")
-            # Still record title to avoid keeping a later duplicate if this was filtered for other reasons?
-            # Better only record when it's a true "seen" content title we accepted or it's clearly the same episode.
+            _log(f"SKIP  [{ep.show_name}] {ep.name}  ({'; '.join(reasons)})")
+            # record title to suppress later dupes of the same content
             if norm and "duplicate-title" not in reasons:
-                # record the title so later dupes are caught
                 seen_titles.add(norm)
             continue
 
         if norm:
             seen_titles.add(norm)
-        if verbose:
-            print(f"KEEP  [{ep.show_name}] {ep.name}  ({ep.remaining_minutes:.1f}m left)")
+        _log(f"KEEP  [{ep.show_name}] {ep.name}  ({ep.remaining_minutes:.1f}m left)")
         kept.append(ep)
 
     return kept
@@ -341,52 +454,96 @@ def get_or_create_playlist(sp: spotipy.Spotify, name: str, description: str, pub
 
 def replace_playlist_items(sp: spotipy.Spotify, playlist_id: str, uris: list[str]) -> None:
     # Replace in chunks. Spotify allows up to 100 URIs per request.
+    # playlist_replace_items requires a list (can be empty) and replaces existing items.
     first_chunk = list(uris[:100])
     sp.playlist_replace_items(playlist_id, first_chunk)
     for chunk in chunked(list(uris[100:]), 100):
         sp.playlist_add_items(playlist_id, chunk)
 
 
-def main() -> int:
-    args = parse_args()
-    load_dotenv(args.config)
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return default
 
-    playlist_name = args.playlist_name or os.getenv("PLAYLIST_NAME", "Podcast Queue")
-    playlist_description = os.getenv("PLAYLIST_DESCRIPTION", "Auto-curated podcast episodes (filtered)")
-    min_remaining = (
-        args.min_remaining_minutes
-        if args.min_remaining_minutes is not None
-        else float(os.getenv("MIN_REMAINING_MINUTES", "3"))
-    )
-    max_per_show = args.max_per_show if args.max_per_show is not None else int(os.getenv("MAX_EPISODES_PER_SHOW", "5"))
-    max_total = args.max_total if args.max_total is not None else int(os.getenv("MAX_PLAYLIST_EPISODES", "100"))
-    rerun_keywords = getenv_list("RERUN_KEYWORDS") or [
-        "rerun", "re-run", "replay", "encore", "rebroadcast", "classic episode", "from the archive", "best of"
-    ]
-    configured_shows = [extract_show_id(s) for s in getenv_list("SHOWS")]
 
-    sp = get_spotify_client()
+def run_filterpod(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """
+    Core entrypoint used by both CLI and Lambda.
+
+    Config keys (all optional; env vars are used as defaults):
+      dry_run, playlist_name, playlist_description, min_remaining_minutes,
+      max_per_show, max_total, include_played, public, verbose, shows (list or CSV string),
+      rerun_keywords (list or CSV string)
+    """
+    cfg = config or {}
+
+    def cfg_get(key: str, env_name: str, default: Any) -> Any:
+        if key in cfg and cfg[key] is not None:
+            return cfg[key]
+        return os.getenv(env_name, default)
+
+    playlist_name = str(cfg.get("playlist_name") or os.getenv("PLAYLIST_NAME", "Podcast Queue"))
+    playlist_description = str(cfg.get("playlist_description") or os.getenv("PLAYLIST_DESCRIPTION", "Auto-curated podcast episodes (filtered)"))
+
+    min_remaining = float(cfg.get("min_remaining_minutes") if cfg.get("min_remaining_minutes") is not None else os.getenv("MIN_REMAINING_MINUTES", "3"))
+    max_per_show = int(cfg.get("max_per_show") if cfg.get("max_per_show") is not None else os.getenv("MAX_EPISODES_PER_SHOW", "5"))
+    max_total = int(cfg.get("max_total") if cfg.get("max_total") is not None else os.getenv("MAX_PLAYLIST_EPISODES", "100"))
+    dry_run = _coerce_bool(cfg.get("dry_run"), _env_bool("DRY_RUN", False))
+    include_played = _coerce_bool(cfg.get("include_played"), _env_bool("INCLUDE_PLAYED", False))
+    public = _coerce_bool(cfg.get("public"), _env_bool("PUBLIC_PLAYLIST", False))
+    verbose = _coerce_bool(cfg.get("verbose"), _env_bool("VERBOSE", False))
+
+    # Shows/rerun keywords can be list or CSV string
+    shows_cfg = cfg.get("shows")
+    if isinstance(shows_cfg, list):
+        configured_shows = [extract_show_id(str(s)) for s in shows_cfg if str(s).strip()]
+    elif isinstance(shows_cfg, str):
+        configured_shows = [extract_show_id(s) for s in shows_cfg.split(",") if s.strip()]
+    else:
+        configured_shows = [extract_show_id(s) for s in getenv_list("SHOWS")]
+
+    rk_cfg = cfg.get("rerun_keywords")
+    if isinstance(rk_cfg, list):
+        rerun_keywords = [str(s).strip() for s in rk_cfg if str(s).strip()]
+    elif isinstance(rk_cfg, str):
+        rerun_keywords = [s.strip() for s in rk_cfg.split(",") if s.strip()]
+    else:
+        rerun_keywords = getenv_list("RERUN_KEYWORDS", DEFAULT_RERUN_KEYWORDS)
+
+    # In Lambda, default to non-interactive auth. Locally allow browser auth.
+    interactive = _coerce_bool(cfg.get("interactive"), not _is_lambda())
+    sp = get_spotify_client(interactive=interactive)
 
     # Resolve shows
     shows: list[dict] = []
+    show_errors: list[str] = []
     if configured_shows:
         for sid in configured_shows:
             try:
                 shows.append(fetch_show(sp, sid))
             except Exception as e:
-                print(f"Warning: could not fetch show {sid}: {e}", file=sys.stderr)
+                show_errors.append(f"show {sid}: {e}")
     else:
         shows = fetch_library_shows(sp)
 
     if not shows:
-        print("No shows found. Add shows to your Spotify library or set SHOWS in .env.")
-        return 1
-
-    print(f"Found {len(shows)} show(s). Fetching and filtering episodes...")
+        return {
+            "ok": False,
+            "error": "No shows found. Add shows to your Spotify library or set SHOWS.",
+            "show_errors": show_errors,
+        }
 
     selected: list[Episode] = []
     seen_episode_ids: set[str] = set()
-    stats = {"fetched": 0, "kept": 0}
+    fetched_count = 0
+    decision_log: list[str] = []
 
     for show in shows:
         show_id = show.get("id")
@@ -395,17 +552,18 @@ def main() -> int:
         try:
             raw_episodes = fetch_show_episodes(sp, show_id, limit_total=max(20, max_per_show * 5))
         except Exception as e:
-            print(f"Warning: could not fetch episodes for {show.get('name', show_id)}: {e}", file=sys.stderr)
+            show_errors.append(f"episodes for {show.get('name', show_id)}: {e}")
             continue
 
         eps = [to_episode(ep, show) for ep in raw_episodes]
-        stats["fetched"] += len(eps)
+        fetched_count += len(eps)
         filtered = filter_episodes(
             eps,
             min_remaining_minutes=min_remaining,
-            include_played=args.include_played,
+            include_played=include_played,
             rerun_keywords=rerun_keywords,
-            verbose=args.verbose,
+            verbose=verbose,
+            log=decision_log if verbose else None,
         )
 
         # Keep top N per show (already newest-first from filter)
@@ -423,31 +581,87 @@ def main() -> int:
     # Global sort: newest first across all shows
     selected.sort(key=lambda e: (e.release_date or dt.date.min, e.show_name.lower(), e.name.lower()), reverse=True)
     selected = selected[:max_total]
-    stats["kept"] = len(selected)
-
-    if not selected:
-        print("No episodes left after filtering. Try loosening filters (e.g. --min-remaining-minutes 1).")
-        return 1
-
-    print(f"\nSelected {stats['kept']} episode(s) (from {stats['fetched']} fetched):")
-    for i, ep in enumerate(selected, 1):
-        date = ep.release_date.isoformat() if ep.release_date else "unknown-date"
-        rem = f"{ep.remaining_minutes:.0f}m left" if ep.resume_position_ms > 0 and not ep.fully_played else "unplayed"
-        flag = " [MAYBE-PAYWALLED]" if ep.is_paywalled else ""
-        print(f"{i:2d}. {date}  {ep.show_name} — {ep.name} ({rem}){flag}")
-
     uris = [ep.uri for ep in selected if ep.uri]
 
-    if args.dry_run:
+    result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "playlist_name": playlist_name,
+        "shows_count": len(shows),
+        "fetched_count": fetched_count,
+        "selected_count": len(selected),
+        "selected": [ep.to_dict() for ep in selected],
+        "show_errors": show_errors,
+    }
+    if verbose:
+        result["decision_log"] = decision_log
+
+    if dry_run or not uris:
+        if not uris:
+            result["message"] = "No episodes left after filtering."
+        return result
+
+    playlist_id = get_or_create_playlist(sp, playlist_name, playlist_description, public=public)
+    replace_playlist_items(sp, playlist_id, uris)
+
+    result["playlist_id"] = playlist_id
+    result["playlist_url"] = f"https://open.spotify.com/playlist/{playlist_id}"
+    result["updated_count"] = len(uris)
+    return result
+
+
+def main() -> int:
+    args = parse_args()
+    # Load local .env for CLI usage; Lambda will use real environment variables.
+    if args.config:
+        load_dotenv(args.config)
+
+    cfg: dict[str, Any] = {
+        "dry_run": args.dry_run,
+        "include_played": args.include_played,
+        "public": args.public,
+        "verbose": args.verbose,
+        "interactive": True,  # local CLI default
+    }
+    if args.playlist_name is not None:
+        cfg["playlist_name"] = args.playlist_name
+    if args.max_per_show is not None:
+        cfg["max_per_show"] = args.max_per_show
+    if args.max_total is not None:
+        cfg["max_total"] = args.max_total
+    if args.min_remaining_minutes is not None:
+        cfg["min_remaining_minutes"] = args.min_remaining_minutes
+
+    try:
+        result = run_filterpod(cfg)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+
+    if not result.get("ok"):
+        print(result.get("error", "Unknown error"), file=sys.stderr)
+        for err in result.get("show_errors", []):
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(f"Found {result['shows_count']} show(s). Fetched {result['fetched_count']} episode(s).")
+    for i, ep in enumerate(result.get("selected", []), 1):
+        date = ep.get("release_date") or "unknown-date"
+        rem = f"{ep.get('remaining_minutes', 0):.0f}m left" if (ep.get("resume_position_ms") or 0) > 0 and not ep.get("fully_played") else "unplayed"
+        flag = " [MAYBE-PAYWALLED]" if ep.get("is_paywalled") else ""
+        print(f"{i:2d}. {date}  {ep['show_name']} — {ep['name']} ({rem}){flag}")
+
+    if result.get("dry_run"):
         print("\nDry run: no playlist changes made.")
         return 0
 
-    playlist_id = get_or_create_playlist(sp, playlist_name, playlist_description, public=args.public)
-    replace_playlist_items(sp, playlist_id, uris)
-
-    playlist_url = f"https://open.spotify.com/playlist/{playlist_id}"
-    print(f"\nUpdated playlist '{playlist_name}' with {len(uris)} episode(s).")
-    print(playlist_url)
+    if result.get("playlist_url"):
+        print(f"\nUpdated playlist '{result['playlist_name']}' with {result.get('updated_count', 0)} episode(s).")
+        print(result["playlist_url"])
+    else:
+        print("\nNo playlist updated.")
+        if result.get("message"):
+            print(result["message"])
     return 0
 
 
