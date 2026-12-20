@@ -204,11 +204,13 @@ def _load_token_cache_json() -> str:
     Load Spotify token cache JSON for non-interactive auth.
 
     Supported sources (first match wins):
-    - SPOTIFY_TOKEN_CACHE_JSON env var (raw JSON string)
+    - SPOTIFY_TOKEN env var (raw JSON string; preferred in Lambda)
+    - SPOTIFY_TOKEN_CACHE_JSON env var (raw JSON string; legacy/local-friendly name)
     - SPOTIFY_TOKEN_SECRET_ID env var (AWS Secrets Manager secret name/ARN; secret value is the JSON)
     - SPOTIFY_TOKEN_SSM_PARAM env var (AWS SSM Parameter Store name; parameter value is the JSON)
     """
-    token_cache_json = os.getenv("SPOTIFY_TOKEN_CACHE_JSON", "").strip()
+    # Primary Lambda env var name (as requested) + backward-compatible fallback.
+    token_cache_json = os.getenv("SPOTIFY_TOKEN", "").strip() or os.getenv("SPOTIFY_TOKEN_CACHE_JSON", "").strip()
     if token_cache_json:
         return token_cache_json
 
@@ -288,8 +290,8 @@ def get_spotify_client(*, interactive: Optional[bool] = None) -> spotipy.Spotify
         if not token:
             raise RuntimeError(
                 "No valid Spotify token available for non-interactive/Lambda use. "
-                "Run locally once to authenticate, then set SPOTIFY_TOKEN_CACHE_JSON to the contents "
-                "of the generated .cache-spotify-token file (or store it in a secret and inject as env var)."
+                "Run locally once to authenticate, then set SPOTIFY_TOKEN (or SPOTIFY_TOKEN_CACHE_JSON) to the contents "
+                "of the generated .cache-spotify-token file, or use SPOTIFY_TOKEN_SECRET_ID / SPOTIFY_TOKEN_SSM_PARAM."
             )
 
     return spotipy.Spotify(auth_manager=auth, requests_timeout=20, retries=3)
