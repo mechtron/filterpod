@@ -165,20 +165,19 @@ If you use `SPOTIFY_TOKEN_SECRET_ID` / `SPOTIFY_TOKEN_SSM_PARAM`, make sure the 
 
 ### Option B: Zip deployment (manual)
 
-1. Build a package (on Linux/x86_64 or arm64 matching your Lambda runtime/arch):
+1. Build the deployment zip (on the same OS/arch family as your Lambda target when possible; for pure-Python deps this is usually fine on macOS):
 
 ```bash
 cd /Users/corey/dev/filterpod
-rm -rf build package.zip
-mkdir build
-pip install -r requirements.txt -t build
-cp filterpod.py lambda_function.py build/
-cd build && zip -r ../package.zip .
+make lambda-package
+# or: ./scripts/build-lambda-package.sh
 ```
 
-2. Create a Lambda function (Python 3.12) and upload `package.zip`
+This creates `dist/filterpod-lambda.zip`.
+
+2. Create a Lambda function (Python 3.12) and upload `dist/filterpod-lambda.zip`
 3. Set handler to `lambda_function.handler`
-4. Set env vars (including `SPOTIFY_TOKEN_CACHE_JSON`)
+4. Set env vars (including `SPOTIFY_TOKEN` / token source vars)
 5. Add an EventBridge schedule trigger if you want automatic refreshes
 
 ### Option C: Container image

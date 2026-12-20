@@ -8,3 +8,12 @@ __pycache__/
 venv/
 config.json
 .DS_Store
+
+# Build / packaging artifacts
+build/
+dist/
+package.zip
+
+# AWS SAM
+.aws-sam/
+samconfig.toml
