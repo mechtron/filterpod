@@ -70,7 +70,7 @@ The code is Lambda-ready (`lambda_function.handler`). The main challenge with Sp
 To stay comfortably within AWS Lambda's free tier, use a small/occasional setup:
 
 - **Memory:** `128 MB` (set in `template.yaml`)
-- **Timeout:** `60 seconds` (usually plenty; Spotify API calls are small)
+- **Timeout:** `30 seconds` (usually plenty; Spotify API calls are small)
 - **Schedule:** `rate(12 hours)` or `rate(1 day)` (default in template is 12 hours)
 - **Architecture:** `arm64` (good performance/cost profile)
 - **Secret storage:** prefer **SSM Parameter Store** parameter for the token cache JSON to avoid Secrets Manager charges outside trial
